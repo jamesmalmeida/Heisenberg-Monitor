@@ -1,0 +1,10 @@
+# Copy this file to graph_mailer.conf and fill in your values.
+# graph_mailer.conf is gitignored and must never be committed.
+
+# Azure AD application credentials (App Registration > Certificates & secrets)
+CLIENT_ID=your-azure-app-client-id
+CLIENT_SECRET=your-azure-app-client-secret
+TENANT_ID=your-azure-tenant-id
+
+# Microsoft 365 mailbox licensed to send via Graph API
+SENDER_EMAIL=your-sender@yourdomain.com
