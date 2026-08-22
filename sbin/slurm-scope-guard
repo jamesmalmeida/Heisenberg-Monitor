@@ -1,0 +1,163 @@
+#!/bin/bash
+# Garante que todo no de computacao tenha um dono PERMANENTE do cgroup
+# /sys/fs/cgroup/system.slice/slurmstepd.scope.
+#
+# POR QUE ISTO EXISTE
+#
+# O slurmd so cria o processo `slurmstepd infinity` - o dono permanente do
+# scope - quando o diretorio do scope AINDA NAO EXISTE. Do fonte do 25.11.7,
+# em src/plugins/cgroup/v2/cgroup_v2.c, _init_slurmd_system_scope():
+#
+#     /* Do only if the cgroup associated to the scope is not created yet. */
+#     if (!stat(stepd_scope_path, &sb))
+#             return SLURM_SUCCESS;
+#
+# O teste e a existencia do DIRETORIO, nao a presenca de um dono permanente.
+# Isso cria a seguinte armadilha:
+#
+#   1. o slurmd e reiniciado num no COM JOBS RODANDO (upgrade, manutencao);
+#   2. o scope existe, porque os stepds dos jobs estao dentro dele, entao o
+#      slurmd volta sem criar nenhum infinity;
+#   3. o no vai esvaziando ate o ultimo job terminar;
+#   4. o scope fica vazio, o systemd o remove ("Deactivated successfully");
+#   5. dai em diante TODO job alocado no no falha no lancamento com
+#        error: cannot read .../slurmstepd.scope/cgroup.controllers
+#        fatal: Couldn't load all plugins
+#      e volta para a fila em launch_failed_requeued_held.
+#
+# O pior e que o no continua aparecendo como `idle` no sinfo, com todos os
+# recursos livres. Nada indica defeito: os jobs simplesmente nao entram.
+# Aconteceu no work8 entre 14/ago 13:31 e 15/ago 14:19 - 25 horas - e dois
+# jobs de usuario ficaram retidos sem ninguem perceber.
+#
+# COMO CONSERTA
+#
+# - scope ausente: reiniciar o slurmd, que ai encontra stat() falhando e cria
+#   o infinity corretamente. Jobs em execucao sobrevivem ao restart.
+# - scope presente mas sem dono permanente (o caso pre-falha): cria-se o dono
+#   na hora, sem reiniciar nada. Nao da para inserir processo no topo do scope
+#   (cgroup v2 proibe processo em cgroup com subtree_control populado, da
+#   EBUSY), entao ele vai no filho `system/`, que e onde o proprio Slurm poe o
+#   infinity dele. Verificado: um processo em cgroup filho mantem o scope
+#   populado e o no continua lancando jobs normalmente.
+#
+# O processo criado e o mesmo binario e o mesmo modo que o slurmd usaria:
+# `slurmstepd infinity` apenas ajusta a protecao de OOM e bloqueia para sempre
+# em poll(NULL, 0, -1).
+set -u
+
+LOG="/root/monitoring/scope-guard.log"
+# Configuracao do sitio. Defaults seguros se o arquivo nao existir: manda para
+# o root e nao consulta LDAP. Ver heisenberg-monitor.conf.example.
+HM_CONF="${HEISENBERG_CONF:-/etc/heisenberg-monitor.conf}"
+[ -r "$HM_CONF" ] && . "$HM_CONF"
+ADMIN_EMAIL="${ADMIN_EMAIL:-root@localhost}"
+LDAP_BASE="${LDAP_BASE:-}"
+RECIPIENT="$ADMIN_EMAIL"
+STEPD="/usr/local/sbin/slurmstepd"
+SCOPE="/sys/fs/cgroup/system.slice/slurmstepd.scope"
+DRYRUN=0
+
+[ "${1:-}" = "--dry-run" ] && DRYRUN=1
+
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"; }
+
+# Executa no no remoto: devolve "<estado> <detalhe>".
+#   OK        ja tem dono permanente
+#   NOHOLDER  scope existe mas ninguem permanente o segura (vai quebrar)
+#   NOSCOPE   scope ausente - o no ja esta rejeitando jobs
+inspect_node() {
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$1" '
+        SCOPE=/sys/fs/cgroup/system.slice/slurmstepd.scope
+        if [ ! -e "$SCOPE/cgroup.controllers" ]; then echo "NOSCOPE"; exit 0; fi
+        for p in $(pgrep -x slurmstepd 2>/dev/null); do
+            c=$(tr "\0" " " < /proc/$p/cmdline 2>/dev/null)
+            case "$c" in *infinity*) echo "OK $p"; exit 0 ;; esac
+        done
+        echo "NOHOLDER"
+    ' 2>/dev/null
+}
+
+# Cria o dono permanente sem reiniciar o slurmd.
+add_holder() {
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$1" '
+        SCOPE=/sys/fs/cgroup/system.slice/slurmstepd.scope
+        [ -e "$SCOPE/cgroup.controllers" ] || { echo "ERRO scope sumiu"; exit 1; }
+        mkdir -p "$SCOPE/system" 2>/dev/null
+        setsid /usr/local/sbin/slurmstepd infinity </dev/null >/dev/null 2>&1 &
+        sleep 1
+        new=""
+        for p in $(pgrep -x slurmstepd 2>/dev/null); do
+            c=$(tr "\0" " " < /proc/$p/cmdline 2>/dev/null)
+            case "$c" in *infinity*) new=$p ;; esac
+        done
+        [ -n "$new" ] || { echo "ERRO nao subiu"; exit 1; }
+        if echo "$new" > "$SCOPE/system/cgroup.procs" 2>/dev/null; then
+            echo "OK $new"
+        else
+            kill "$new" 2>/dev/null
+            echo "ERRO nao consegui mover para o scope"
+            exit 1
+        fi
+    ' 2>/dev/null
+}
+
+problems=""
+for node in $(sinfo -h -o "%n" 2>/dev/null | sort -u); do
+    state=$(inspect_node "$node")
+    case "$state" in
+        OK*)
+            ;;
+        NOHOLDER)
+            log "$node: scope sem dono permanente - o no quebraria ao esvaziar"
+            if [ "$DRYRUN" -eq 1 ]; then
+                echo "$node: NOHOLDER (dry-run, nada feito)"
+            else
+                r=$(add_holder "$node")
+                case "$r" in
+                    OK*) log "$node: dono criado (pid ${r#OK }) sem reiniciar slurmd"
+                         problems+="  - ${node}: scope estava sem dono permanente; criado sem reiniciar o slurmd. O no teria parado de aceitar jobs ao esvaziar."$'\n' ;;
+                    *)   log "$node: FALHA ao criar dono: $r"
+                         problems+="  - ${node}: FALHA ao criar dono do scope: $r"$'\n' ;;
+                esac
+            fi
+            ;;
+        NOSCOPE)
+            log "$node: scope AUSENTE - o no esta rejeitando todo job"
+            if [ "$DRYRUN" -eq 1 ]; then
+                echo "$node: NOSCOPE (dry-run, nada feito)"
+            else
+                ssh -o BatchMode=yes -o ConnectTimeout=10 "$node" \
+                    'systemctl restart slurmd' 2>/dev/null
+                sleep 4
+                r=$(inspect_node "$node")
+                case "$r" in
+                    OK*) log "$node: recuperado com restart do slurmd"
+                         problems+="  - ${node}: scope AUSENTE, o no rejeitava todos os jobs. Recuperado com restart do slurmd."$'\n' ;;
+                    *)   log "$node: restart NAO recuperou (estado=$r)"
+                         problems+="  - ${node}: scope AUSENTE e o restart do slurmd NAO resolveu. Precisa de atencao manual."$'\n' ;;
+                esac
+            fi
+            ;;
+        "")
+            log "$node: sem resposta ao ssh"
+            ;;
+    esac
+done
+
+if [ -n "$problems" ] && [ "$DRYRUN" -eq 0 ]; then
+    {
+        printf 'To: %s\r\n' "$RECIPIENT"
+        printf 'Subject: [SLURM] Scope de cgroup consertado em no(s) do cluster\r\n'
+        printf 'MIME-Version: 1.0\r\n'
+        printf 'Content-Type: text/html; charset=UTF-8\r\n'
+        printf '\r\n'
+        printf '<html><body>\r\n'
+        printf '<p>O guardiao do cgroup encontrou e corrigiu o seguinte em %s:</p>\r\n' "$(date '+%d/%m/%Y %H:%M')"
+        printf '<pre>%s</pre>\r\n' "$problems"
+        printf '<p>Causa: o slurmd so cria o processo que segura o scope quando o diretorio ainda nao existe. Se ele e reiniciado com jobs rodando, nao cria; quando o ultimo job termina, o scope some e o no passa a recusar jobs em silencio, continuando a aparecer como idle.</p>\r\n'
+        printf '</body></html>\r\n'
+    } | /usr/sbin/sendmail -t
+fi
+
+exit 0

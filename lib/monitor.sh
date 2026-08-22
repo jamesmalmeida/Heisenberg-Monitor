@@ -1,6 +1,12 @@
 #!/bin/bash
 
-RECIPIENT="james.almeida@ilum.cnpem.br"
+# Configuracao do sitio. Defaults seguros se o arquivo nao existir: manda para
+# o root e nao consulta LDAP. Ver heisenberg-monitor.conf.example.
+HM_CONF="${HEISENBERG_CONF:-/etc/heisenberg-monitor.conf}"
+[ -r "$HM_CONF" ] && . "$HM_CONF"
+ADMIN_EMAIL="${ADMIN_EMAIL:-root@localhost}"
+LDAP_BASE="${LDAP_BASE:-}"
+RECIPIENT="$ADMIN_EMAIL"
 KILL=0
 KILL_THRESHOLD=2
 
@@ -66,7 +72,7 @@ wazuh
 ilum"
 
 # So faz sentido cobrar uso da fila de quem TEM conta no cluster. As contas do
-# LDAP ocupam a faixa 20.240.001 a 1.520.260.042 (conferido no diretorio); tudo
+# LDAP ocupam uma faixa alta e contigua (confira no seu diretorio); tudo
 # abaixo disso e conta local ou de sistema do proprio no - `man` (6),
 # `_chrony` (988), `ilum` (1000), `gdm-greeter` (60578), `nobody` (65534).
 # O corte em 1.000.000 fica com folga larga dos dois lados.
@@ -231,7 +237,7 @@ log_audit() {
 }
 
 get_user_email() {
-    ldapsearch -x -b "dc=work0" "(uid=$1)" mail 2>/dev/null | awk '/^mail:/ {print $2; exit}'
+    [ -n "$LDAP_BASE" ] && ldapsearch -x -b "$LDAP_BASE" "(uid=$1)" mail 2>/dev/null | awk '/^mail:/ {print $2; exit}'
 }
 
 # Encerra APENAS os processos identificados como bypass, nunca a sessao inteira.

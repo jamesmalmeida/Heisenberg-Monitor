@@ -19,9 +19,15 @@ set -uo pipefail
 PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export PATH
 
-RECIPIENT="james.almeida@ilum.cnpem.br"
+# Configuracao do sitio. Defaults seguros se o arquivo nao existir: manda para
+# o root e nao consulta LDAP. Ver heisenberg-monitor.conf.example.
+HM_CONF="${HEISENBERG_CONF:-/etc/heisenberg-monitor.conf}"
+[ -r "$HM_CONF" ] && . "$HM_CONF"
+ADMIN_EMAIL="${ADMIN_EMAIL:-root@localhost}"
+LDAP_BASE="${LDAP_BASE:-}"
+RECIPIENT="$ADMIN_EMAIL"
 # Sem header From: o graph_mailer.py so consome To:, Cc: e Subject:, e envia
-# sempre como o SENDER_EMAIL do graph_mailer.conf (heisenberg@ilum.cnpem.br).
+# sempre como o SENDER_EMAIL configurado no graph_mailer.conf.
 # Um From: aqui e ignorado - mantido fora para nao divergir do monitor.sh.
 KEYFILE="/root/monitoring/.llm_key"
 AUDIT_LOG="/root/monitoring/audit.log"

@@ -26,3 +26,4 @@ vasp-6.6.1-aocl.module.bak.*
 # artefatos de sessao/handover
 .claude/
 slurm-advisor-handover.html
+bin/__pycache__/

@@ -1,0 +1,134 @@
+#!/bin/bash
+# Classifica um nome de processo como CALCULO ou FERRAMENTA, com apoio da IlumA,
+# e mantem o resultado em cache.
+#
+# Uso:
+#   classify-proc <nome>        classifica (usa cache; consulta a IlumA se novo)
+#   classify-proc --list        mostra o cache
+#   classify-proc --exempt      lista so os FERRAMENTA (para o monitor filtrar)
+#
+# Sai com 0 e imprime CALCULO ou FERRAMENTA. Se nao souber, imprime DESCONHECIDO
+# e sai 1 - e o chamador deve tratar isso como "siga o criterio deterministico".
+#
+# POR QUE ISTO EXISTE
+#
+# O monitor.sh decide se um processo e calculo fora da fila a partir de uma
+# lista de nomes mantida a mao. Essa lista envelhece: dos 35 nomes ja flagrados
+# no audit.log, 10 eram ambiente grafico (gnome-shell, nautilus, ibus...) que
+# ninguem tinha listado, e o ritmo de nomes novos so cresce - 6 em junho, 14 em
+# julho, 21 em agosto. Cada nome nao listado e ou um falso positivo esperando
+# acontecer, ou um bypass real passando batido.
+#
+# Saber que `mmseqs` e busca de sequencias e `gdk-pixbuf-quer` e biblioteca de
+# imagem do GTK e conhecimento de linguagem, nao regra objetiva - o unico ponto
+# deste sistema onde um modelo tem vantagem real sobre um teste em bash.
+#
+# A TRAVA DE SEGURANCA
+#
+# O risco e assimetrico: dizer "nao e calculo" por engano custa um bypass nao
+# detectado; dizer "e calculo" por engano mata o processo de alguem. Por isso a
+# IlumA so pode ABSOLVER. O resultado FERRAMENTA vira excecao permanente; o
+# resultado CALCULO nao promove nada - o processo ainda precisa passar por todos
+# os criterios deterministicos do monitor (>= 25% de CPU, sem alocacao no
+# Slurm, duas verificacoes consecutivas). Se a IlumA falhar, demorar ou entrar
+# no laco de raciocinio que ela tem em ~12% das chamadas, o resultado e
+# DESCONHECIDO e o comportamento volta a ser exatamente o de hoje.
+#
+# O cache e um arquivo de texto editavel: se ela errar, corrija a linha a mao e
+# marque a origem como `manual`, que nunca mais e reconsultada.
+set -u
+
+CACHE="/root/monitoring/proc-classification.tsv"
+LOG="/root/monitoring/classify-proc.log"
+TIMEOUT=120
+
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"; }
+
+init_cache() {
+    [ -f "$CACHE" ] && return 0
+    { printf '# nome\tclasse\tdata\torigem\n'
+      printf '# classe: CALCULO (software cientifico) | FERRAMENTA (nao e calculo)\n'
+      printf '# origem: iluma | manual   — linhas manual nunca sao reconsultadas\n'
+    } > "$CACHE"
+    chmod 0644 "$CACHE"
+}
+
+lookup() {
+    awk -F'\t' -v n="$1" '$1 == n { print $2; found=1; exit } END { if (!found) exit 1 }' \
+        "$CACHE" 2>/dev/null
+}
+
+remember() {
+    printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$(date '+%Y-%m-%d')" "$3" >> "$CACHE"
+}
+
+ask_iluma() {
+    local name="$1" out
+    # Prompt no formato de gatilho binario, que foi o que reduziu o laco de
+    # raciocinio de ~50% para ~12% nos prompts do advisor: duas categorias
+    # objetivas, resposta de uma palavra, nada para calcular.
+    out=$(timeout "$TIMEOUT" ask-iluma --raw --max-tokens 2000 \
+"Voce classifica nomes de processo de um cluster HPC em DUAS categorias.
+
+FERRAMENTA — ambiente grafico, gerenciador de pacotes, editor de texto, shell,
+comando de monitoramento, utilitario de sistema, cliente interativo, COMPILADOR
+e suas etapas internas.
+
+CALCULO — programa de simulacao cientifica, analise de dados de pesquisa,
+bioinformatica, quimica computacional, dinamica molecular, treinamento de
+modelo, ou linguagem de proposito geral usada para rodar calculo (python, R,
+java, node).
+
+Na duvida entre as duas, responda CALCULO.
+
+Responda com UMA palavra, sem pontuacao e sem explicacao: FERRAMENTA ou CALCULO.
+
+Nome do processo: ${name}" 2>>"$LOG")
+
+    # So aceita resposta limpa. Qualquer coisa fora do esperado vira desconhecido.
+    case "$(printf '%s' "$out" | tr -d '[:space:].' | tr '[:lower:]' '[:upper:]')" in
+        FERRAMENTA) echo FERRAMENTA ;;
+        CALCULO)    echo CALCULO ;;
+        *)          return 1 ;;
+    esac
+}
+
+init_cache
+
+case "${1:-}" in
+    --list)
+        grep -v '^#' "$CACHE" 2>/dev/null
+        exit 0
+        ;;
+    --exempt)
+        awk -F'\t' '$1 !~ /^#/ && $2 == "FERRAMENTA" { print $1 }' "$CACHE" 2>/dev/null
+        exit 0
+        ;;
+    "")
+        echo "uso: $0 <nome-do-processo> | --list | --exempt" >&2
+        exit 2
+        ;;
+esac
+
+name="$1"
+# Nome vem da saida do ps; aceita so o que e plausivel como comm(2).
+if ! printf '%s' "$name" | grep -qE '^[A-Za-z0-9_.:+-]{1,15}$'; then
+    echo DESCONHECIDO
+    exit 1
+fi
+
+if cached=$(lookup "$name"); then
+    echo "$cached"
+    exit 0
+fi
+
+if result=$(ask_iluma "$name"); then
+    remember "$name" "$result" "iluma"
+    log "$name -> $result (iluma)"
+    echo "$result"
+    exit 0
+fi
+
+log "$name -> DESCONHECIDO (IlumA sem resposta utilizavel)"
+echo DESCONHECIDO
+exit 1

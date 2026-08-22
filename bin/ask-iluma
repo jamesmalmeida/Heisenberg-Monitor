@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""
+ask-iluma - envia uma tarefa para a LLM local (iluma) e devolve o texto.
+
+Uso:
+    ask-iluma "resuma isto em 3 topicos" < arquivo.log
+    ask-iluma --file /var/log/syslog "quantos erros distintos aparecem?"
+    cat dados.csv | ask-iluma --max-tokens 8000 "converta para markdown"
+
+Opcoes:
+    --file PATH        le os dados deste arquivo em vez do stdin
+    --max-tokens N     limite de saida (padrao 4000)
+    --temp N           temperatura (padrao 0.2)
+    --max-input N      corta a entrada em N caracteres (padrao 400000)
+    --no-think         desliga o raciocinio: ~10x mais rapido e nunca trava,
+                       mas a resposta e mais rasa (usado sozinho como fallback)
+    --raw              imprime so o texto, sem cabecalho de aviso
+    --json             devolve o JSON bruto da API
+
+Credenciais vem de /root/monitoring/.llm_key (modo 0600).
+
+IMPORTANTE - o iluma e um modelo de RACIOCINIO: ele gasta tokens pensando antes
+de responder, e o texto util so aparece em message.content. Quando o content
+volta vazio com finish_reason=length, o orcamento foi gasto pensando.
+
+Isso acontece por LACO, nao por falta de espaco: o modelo repete o mesmo bloco
+de auto-revisao ate o corte, e com max_tokens=90000 chegou a consumir os 90000
+sem terminar. Aumentar o teto nao adianta. Como a falha e estocastica (~11% com
+prompt bem escrito), a recuperacao e por reamostragem: repete com os mesmos
+parametros e, se travar de novo, repete sem raciocinio (--no-think), que sempre
+responde mas com qualidade menor.
+
+Prompt que trava com frequencia costuma ter regra ambigua: o modelo reabre a
+mesma decisao sem conseguir fecha-la. Prefira regras no formato
+"condicao objetiva: acao", e evite pedir contas.
+"""
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+KEYFILE = "/root/monitoring/.llm_key"
+DEFAULT_MAX_TOKENS = 4000
+# Teto da tentativa sem raciocinio. Medido: sem pensar, a resposta ocupa 379 a
+# 664 tokens, entao 3000 e folga larga e ainda deixa mais espaco de entrada.
+NOTHINK_MAX_TOKENS = 3000
+
+# O iluma tem janela contando ENTRADA + SAIDA somadas. Pedir mais que isso
+# devolve HTTP 400, nao truncamento silencioso. Medicao real neste endpoint com
+# conteudo de log: 40000 caracteres -> 18992 tokens, ou seja ~2,1 chars/token
+# (log e denso: timestamps, IDs, pontuacao). Usamos 2.0 como margem
+# conservadora ao converter caracteres em tokens.
+#
+# 2026-08-10: janela ampliada de 32768 para 100000 (max_total_tokens do vLLM).
+# Verificado por sondagem: 90000 aceito, 100000 rejeitado - a saida sozinha nao
+# pode igualar o total, sempre ha entrada. Se o servidor for reconfigurado de
+# novo, basta ajustar esta constante: o orcamento de entrada, o corte automatico
+# e o teto da retentativa derivam todos dela.
+CONTEXT_LIMIT = 100000
+CHARS_PER_TOKEN = 2.0
+SAFETY_TOKENS = 512
+
+
+def load_config(path=KEYFILE):
+    cfg = {}
+    try:
+        with open(path) as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                cfg[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError as exc:
+        sys.exit(f"ask-iluma: nao consegui ler {path}: {exc}")
+    for required in ("LLM_ENDPOINT", "LLM_MODEL", "LLM_API_KEY"):
+        if not cfg.get(required):
+            sys.exit(f"ask-iluma: {required} ausente em {path}")
+    return cfg
+
+
+def call(cfg, prompt, max_tokens, temperature, timeout=600, thinking=True):
+    payload = {
+        "model": cfg["LLM_MODEL"],
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+    }
+    if not thinking:
+        # O template do modelo (Qwen3) aceita esta chave e pre-preenche um bloco
+        # <think></think> vazio e ja fechado, entao o modelo vai direto ao texto.
+        # Nao e limitar o raciocinio: e nao deixar ele comecar.
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+    body = json.dumps(payload).encode()
+    req = urllib.request.Request(
+        cfg["LLM_ENDPOINT"].rstrip("/") + "/chat/completions",
+        data=body,
+        headers={
+            "Authorization": "Bearer " + cfg["LLM_API_KEY"],
+            "Content-Type": "application/json",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.load(resp)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:300]
+        sys.exit(f"ask-iluma: HTTP {exc.code} - {detail}")
+    except Exception as exc:                                  # noqa: BLE001
+        sys.exit(f"ask-iluma: falha na chamada - {exc}")
+
+
+def extract(resp):
+    """Devolve (texto, finish_reason, tokens_saida)."""
+    choice = resp["choices"][0]
+    msg = choice.get("message", {})
+    text = (msg.get("content") or "").strip()
+    return text, choice.get("finish_reason"), resp.get("usage", {}).get("completion_tokens", 0)
+
+
+def build_prompt(instruction, data, max_tokens, user_limit=0):
+    """Monta o prompt cabendo na janela para o max_tokens pedido.
+
+    Entrada e saida dividem a MESMA janela (CONTEXT_LIMIT), entao aumentar a
+    saida obriga a encolher a entrada. Pedir mais que a janela devolve HTTP 400,
+    nao truncamento silencioso.
+    """
+    budget_tokens = CONTEXT_LIMIT - max_tokens - SAFETY_TOKENS
+    if budget_tokens <= 0:
+        sys.exit(
+            f"ask-iluma: --max-tokens {max_tokens} nao cabe na janela de "
+            f"{CONTEXT_LIMIT} tokens. Reduza para no maximo "
+            f"{CONTEXT_LIMIT - SAFETY_TOKENS - 1000}."
+        )
+    budget_chars = int(budget_tokens * CHARS_PER_TOKEN) - len(instruction)
+    limit = min(user_limit, budget_chars) if user_limit > 0 else budget_chars
+    limit = max(limit, 0)
+    truncated = len(data) > limit
+    chunk = data[:limit] if truncated else data
+    prompt = instruction if not chunk else f"{instruction}\n\n---\n{chunk}"
+    return prompt, truncated, limit
+
+
+def main():
+    ap = argparse.ArgumentParser(add_help=True)
+    ap.add_argument("prompt", nargs="+")
+    ap.add_argument("--file")
+    ap.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS)
+    ap.add_argument("--temp", type=float, default=0.2)
+    ap.add_argument("--max-input", type=int, default=0,
+                    help="corta a entrada; 0 = calcular a partir da janela do modelo")
+    ap.add_argument("--no-think", dest="no_think", action="store_true",
+                    help="desliga o raciocinio do modelo: ~10x mais rapido e "
+                         "nunca trava, mas a resposta e mais rasa")
+    ap.add_argument("--raw", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args()
+
+    instruction = " ".join(args.prompt)
+
+    data = ""
+    if args.file:
+        try:
+            with open(args.file, "rb") as fh:
+                data = fh.read().decode("utf-8", "replace")
+        except OSError as exc:
+            sys.exit(f"ask-iluma: nao consegui ler {args.file}: {exc}")
+    elif not sys.stdin.isatty():
+        data = sys.stdin.read()
+
+    prompt, truncated, limit = build_prompt(
+        instruction, data, args.max_tokens, args.max_input
+    )
+
+    cfg = load_config()
+    resp = call(cfg, prompt, args.max_tokens, args.temp,
+                thinking=not args.no_think)
+
+    if args.json:
+        print(json.dumps(resp, ensure_ascii=False, indent=2))
+        return
+
+    text, finish, used = extract(resp)
+
+    # Modelo de raciocinio: quando o content volta vazio com finish=length, o
+    # orcamento inteiro foi gasto pensando.
+    #
+    # A versao anterior repetia com o DOBRO de max_tokens. Isso nao funciona, e
+    # a medicao mostra por que: a falha nao e falta de espaco, e um laco
+    # degenerado. Capturado o texto do raciocinio, ele repete o mesmo bloco ate
+    # o corte - 492 vezes seguidas de "Wait, check `gres`. / I will NOT include
+    # it." num caso, 320 de "Wait, I need to check the `NCORE` rule again." em
+    # outro. Com max_tokens=90000 o laco consumiu os 90000 (238 mil caracteres,
+    # 28 minutos) e ainda devolveu vazio. Nenhum teto captura isso.
+    #
+    # O que funciona e que a falha e um SORTEIO: o mesmo prompt, na mesma
+    # temperatura, as vezes converge em ~5000 tokens e as vezes trava. Medido
+    # ~11% de travamento com os prompts de gatilho. Entao:
+    #
+    #   tentativa 2: MESMOS parametros, so uma amostra nova   (~89% de acerto)
+    #   tentativa 3: sem raciocinio nenhum                    (sempre responde)
+    #
+    # A tentativa 3 responde em ~10 s em vez de ~100 s, mas com qualidade menor:
+    # sem o raciocinio o modelo inverte regras e inventa problemas. E rede de
+    # seguranca, nao caminho preferencial - por isso so entra depois de duas
+    # tentativas com pensamento.
+    if not text and finish == "length" and not args.no_think:
+        print(
+            f"ask-iluma: resposta vazia com max_tokens={args.max_tokens} "
+            f"(laco no raciocinio); repetindo com os mesmos parametros",
+            file=sys.stderr,
+        )
+        resp = call(cfg, prompt, args.max_tokens, args.temp)
+        text, finish, used = extract(resp)
+
+    if not text and finish == "length" and not args.no_think:
+        print(
+            "ask-iluma: segunda tentativa tambem travou; repetindo sem "
+            "raciocinio (enable_thinking=false) - resposta mais rasa",
+            file=sys.stderr,
+        )
+        resp = call(cfg, prompt, min(args.max_tokens, NOTHINK_MAX_TOKENS),
+                    args.temp, thinking=False)
+        text, finish, used = extract(resp)
+
+    if not text:
+        sys.exit(
+            f"ask-iluma: sem conteudo utilizavel (finish_reason={finish}, "
+            f"tokens={used}). Aumente --max-tokens ou reduza a entrada."
+        )
+
+    if truncated and not args.raw:
+        print(
+            f"[aviso] entrada cortada em {limit} caracteres "
+            f"(janela do modelo: {CONTEXT_LIMIT} tokens, saida reservada: "
+            f"{args.max_tokens})",
+            file=sys.stderr,
+        )
+    if finish == "length" and not args.raw:
+        print("[aviso] resposta pode estar incompleta (finish_reason=length)", file=sys.stderr)
+
+    print(text)
+
+
+if __name__ == "__main__":
+    main()

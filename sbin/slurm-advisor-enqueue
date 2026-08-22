@@ -1,0 +1,48 @@
+#!/bin/bash
+# Enfileira um job para analise do advisor. Chamado pelos wrappers de
+# PrologSlurmctld e EpilogSlurmctld, portanto rodando como SlurmUser.
+#
+# Este script precisa ser TRIVIAL e RAPIDO. O slurmctld nao espera o processo
+# terminar: ele espera EOF nos descritores de stdout/stderr que o wrapper
+# herda. Enquanto qualquer descendente mantiver esses descritores abertos, o
+# job fica em CONFIGURING. Era isso que prendia jobs por 30-370 s -- nao a
+# lentidao da analise em si, mas o fato de ela rodar pendurada no descritor.
+#
+# Por isso a analise NAO acontece aqui. Escrevemos um arquivo na fila e saimos;
+# quem analisa e o slurm-advisor-drain, disparado por unidade .path do systemd,
+# com ciclo de vida proprio, fora da arvore do slurmctld.
+#
+# Uso: slurm-advisor-enqueue <prolog|epilog>
+
+QUEUE=/var/spool/slurm-advisor/queue
+
+MODE="$1"
+case "$MODE" in
+    prolog|epilog) ;;
+    *) exit 0 ;;   # nunca falhar: falha aqui e job preso na fila
+esac
+
+# O nome do job e texto livre (sbatch -J) e o Slurm PRESERVA \r\n dentro dele.
+# Como o arquivo de fila e chave=valor por linha, um nome com quebra de linha
+# poderia forjar campos ("...\nmode=epilog\njobid=1"). Removemos a faixa de
+# controle C0 mais DEL, deixando UTF-8 acentuado intacto -- mesma limpeza que o
+# runner ja faz para cabecalho de e-mail, aplicada aqui na entrada.
+clean() { printf '%s' "$1" | tr -d '\000-\037\177' | cut -c1-200; }
+
+ID=$(clean "${SLURM_JOB_ID:-}")
+[ -n "$ID" ] || exit 0
+
+TMP="$QUEUE/.tmp.$$.$RANDOM"
+{
+    printf 'mode=%s\n'    "$MODE"
+    printf 'jobid=%s\n'   "$ID"
+    printf 'user=%s\n'    "$(clean "${SLURM_JOB_USER:-}")"
+    printf 'jobname=%s\n' "$(clean "${SLURM_JOB_NAME:-}")"
+    printf 'array=%s\n'   "$(clean "${SLURM_ARRAY_TASK_ID:-}")"
+    printf 'queued=%s\n'  "$(date +%s)"
+} > "$TMP" 2>/dev/null || exit 0
+
+# mv dentro do mesmo diretorio e atomico: o drain nunca ve arquivo pela metade.
+mv -f "$TMP" "$QUEUE/${MODE}-${ID}-$(date +%s%N).job" 2>/dev/null
+
+exit 0

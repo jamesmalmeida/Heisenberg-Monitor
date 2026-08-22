@@ -1,0 +1,33 @@
+# heisenberg-monitor.conf — configuracao do sitio
+#
+# Instale como /etc/heisenberg-monitor.conf (modo 0644; nao contem segredo).
+# Todo componente em bash faz `. "$CONF"` no inicio e cai em defaults seguros
+# se o arquivo nao existir, entao um sistema sem config nao quebra: apenas
+# manda e-mail para root e nao resolve endereco no LDAP.
+#
+# Segredos NAO ficam aqui:
+#   /root/monitoring/.llm_key      credenciais e endpoint da LLM (modo 0600)
+#   /etc/heisenberg/graph_mailer.conf   OAuth2 do Microsoft Graph (modo 0600)
+
+# Para onde vao os alertas de administracao e a copia (Cc) dos avisos a usuario.
+ADMIN_EMAIL="root@localhost"
+
+# Base de busca do LDAP para resolver o e-mail do usuario a partir do uid.
+# Se vazia, o sistema nao consulta o LDAP e manda tudo para o ADMIN_EMAIL.
+LDAP_BASE=""
+
+# Menor UID considerado "usuario do cluster". Contas de sistema e de servico
+# ficam abaixo desta linha e sao ignoradas pela deteccao de bypass de fila.
+# Confira a faixa que o seu diretorio usa antes de mudar.
+MIN_CLUSTER_UID=1000000
+
+# Diretorio de runtime: estado, logs, arquivo de auditoria e fila do advisor.
+# Precisa ser gravavel pelo root e NAO deve ficar dentro do repositorio.
+MONITOR_DIR="/root/monitoring"
+
+# vasp-hang-watch: usuarios cujos jobs recebem a checagem de colisao de
+# diretorio (dois jobs gravando na mesma pasta). Lista separada por espacos;
+# vazia desliga a checagem. O aviso vai para COLLISION_TO, ou para o
+# ADMIN_EMAIL se nao definido.
+COLLISION_USERS=""
+COLLISION_TO=""
