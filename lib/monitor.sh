@@ -230,6 +230,16 @@ warn() {
     warnings+="  - ${msg}"$'\n'
 }
 
+# Acao IRREVERSIVEL de fato executada (processo encerrado ou job cancelado).
+# So isto dispara e-mail ao administrador -- ver o bloco de envio no fim do
+# arquivo. Deteccao que ainda nao virou acao vai para warn() e sai no relatorio
+# diario, que le o audit.log.
+enforce() {
+    local msg="$1"
+    echo "  ENFORCED: $msg"
+    enforcements+="  - ${msg}"$'\n'
+}
+
 log_audit() {
     # Fields: timestamp, type (BYPASS|GPU_IDLE), user, location (node|jobID), flag_count, action, detail
     printf '%s,%s,%s,%s,%s,%s,%s\n' \
@@ -300,6 +310,7 @@ notify_user() {
 }
 
 warnings=""
+enforcements=""
 
 # Remove stale GPU state files for jobs no longer in the queue.
 # Sao tres familias, uma por caso: gpuidle_ (pediu GPU e nao usa), gpunogres_
@@ -436,7 +447,7 @@ for node in $all_nodes; do
                         warn "$user tinha processos em $node sem alocacao - ao encerrar, nenhum continuava vivo"
                     else
                         log_audit "BYPASS" "$user" "$node" "$_count" "KILLED" "$proc_list pids=[$killed_pids]"
-                        warn "$user had processes on $node with no SLURM allocation - flagged ${_count}/${KILL_THRESHOLD}, processes killed (PIDs: $killed_pids)"
+                        enforce "$user had processes on $node with no SLURM allocation - flagged ${_count}/${KILL_THRESHOLD}, processes killed (PIDs: $killed_pids)"
                         user_email=$(get_user_email "$user")
                         notify_user "$user_email" \
                             "[SLURM] Seus processos no no $node foram encerrados" \
@@ -512,7 +523,7 @@ for node in $all_nodes; do
                     scancel "$job"
                     rm -f "$_sf"
                     log_audit "GPU_NOGRES" "$user" "$node" "$_count" "CANCELLED" "job=$job"
-                    warn "job $job (user $user) esta na particao gpu sem pedir GPU (--gres ausente) - cancelado"
+                    enforce "job $job (user $user) esta na particao gpu sem pedir GPU (--gres ausente) - cancelado"
                     user_email=$(get_user_email "$user")
                     notify_user "$user_email" \
                         "[SLURM] Seu job $job foi cancelado - faltou pedir GPU" \
@@ -561,7 +572,7 @@ for node in $all_nodes; do
                     scancel "$job"
                     rm -f "$_sf"
                     log_audit "GPU_PARTIAL" "$user" "$node" "$_count" "CANCELLED" "job=$job usa=$gpus_used pediu=$gpus_req"
-                    warn "job $job (user $user) reservou $gpus_req GPUs e usou $gpus_used por ${_mins} min - cancelado"
+                    enforce "job $job (user $user) reservou $gpus_req GPUs e usou $gpus_used por ${_mins} min - cancelado"
                     user_email=$(get_user_email "$user")
                     notify_user "$user_email" \
                         "[SLURM] Seu job $job foi cancelado - $gpus_req GPUs reservadas, $gpus_used em uso" \
@@ -608,7 +619,7 @@ for node in $all_nodes; do
                     scancel "$job"
                     rm -f "$_sf"
                     log_audit "GPU_IDLE" "$user" "$node" "$_count" "CANCELLED" "job=$job"
-                    warn "job $job (user $user) on GPU node $node had no GPU processes - flagged ${_count}/${KILL_THRESHOLD}, job cancelled"
+                    enforce "job $job (user $user) on GPU node $node had no GPU processes - flagged ${_count}/${KILL_THRESHOLD}, job cancelled"
                     user_email=$(get_user_email "$user")
                     notify_user "$user_email" \
                         "[SLURM] Seu job $job foi cancelado - GPU reservada sem uso" \
@@ -656,24 +667,43 @@ if [[ -x "$CLASSIFIER" && ${#_unknown_procs[@]} -gt 0 ]]; then
     done
 fi
 
-if [[ -n "$warnings" ]]; then
-    html_items=$(printf '%s' "$warnings" | awk '
-        /^  - /         { if (item != "") print "<li>" item "</li>"
-                          item = substr($0, 5); next }
-        /^    Processes:/ { item = item "<br><small>" substr($0, 5) "</small>"; next }
-        END             { if (item != "") print "<li>" item "</li>" }
-    ')
+# So manda e-mail quando alguma coisa foi REALMENTE encerrada. Antes qualquer
+# deteccao disparava mensagem, e a maior parte nunca virava acao: em 7 dias de
+# agosto/2026 foram 43 eventos apenas sinalizados contra 10 acoes de fato
+# (6 processos encerrados, 4 jobs cancelados). Quatro em cada cinco e-mails
+# pediam atencao para algo que se resolvia sozinho no ciclo seguinte, e o efeito
+# foi o previsivel: a mensagem virou ruido e deixou de ser lida.
+#
+# O que apenas foi sinalizado NAO se perde -- continua no audit.log (linhas
+# FLAGGED/WARNED), que o relatorio diario le e resume uma vez por dia. E a
+# divisao certa: e-mail imediato para o que e irreversivel, digest diario para
+# o resto.
+if [[ -n "$enforcements" ]]; then
+    to_html() {
+        printf '%s' "$1" | awk '
+            /^  - /           { if (item != "") print "<li>" item "</li>"
+                                item = substr($0, 5); next }
+            /^    Processes:/ { item = item "<br><small>" substr($0, 5) "</small>"; next }
+            END               { if (item != "") print "<li>" item "</li>" }
+        '
+    }
+    n_enf=$(printf '%s' "$enforcements" | grep -c '^  - ')
     {
         printf 'To: %s\r\n' "$RECIPIENT"
-        printf 'Subject: [SLURM Monitor] Issues detected on %s - %s\r\n' \
-            "$(hostname)" "$(date '+%Y-%m-%d %H:%M')"
+        printf 'Subject: %s[SLURM Monitor] %s acao(oes) executada(s) em %s - %s\r\n' \
+            "${MONITOR_ICON:+$MONITOR_ICON }" "$n_enf" "$(hostname)" "$(date '+%Y-%m-%d %H:%M')"
         printf 'MIME-Version: 1.0\r\n'
         printf 'Content-Type: text/html; charset=UTF-8\r\n'
         printf '\r\n'
-        printf '<html><body>\r\n'
-        printf '<p>The following issues were detected during the SLURM monitoring run on <b>%s</b>:</p>\r\n' \
+        printf '<html><body style="font-family:Arial,Helvetica,sans-serif;font-size:14px;color:#222">\r\n'
+        printf '<p>Processos encerrados ou jobs cancelados na execucao de <b>%s</b>:</p>\r\n' \
             "$(date '+%Y-%m-%d %H:%M:%S')"
-        printf '<ul>\r\n%s\r\n</ul>\r\n' "$html_items"
+        printf '<ul>\r\n%s\r\n</ul>\r\n' "$(to_html "$enforcements")"
+        if [[ -n "$warnings" ]]; then
+            printf '<p style="color:#666;margin-top:18px"><b>Contexto</b> &mdash; tambem detectado nesta execucao, sem acao tomada:</p>\r\n'
+            printf '<ul style="color:#666">\r\n%s\r\n</ul>\r\n' "$(to_html "$warnings")"
+        fi
+        printf '<p style="color:#aaa;font-size:11px;margin-top:20px">Deteccoes sem acao nao geram e-mail; elas saem no relatorio diario.</p>\r\n'
         printf '</body></html>\r\n'
     } | sendmail -t
 fi

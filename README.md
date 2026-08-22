@@ -133,6 +133,12 @@ LLM failure changes nothing.
 
 ### Other fixes
 - `KILL_THRESHOLD` default is now **2** (≈ 20 min).
+- **The admin is e-mailed only when something was actually killed.** Previously
+  every detection sent mail; over a sample week that was 43 flag-only events
+  against 10 real actions, so four in five messages asked for attention on
+  something that resolved itself next cycle — and the mail stopped being read.
+  Flag-only detections still land in `audit.log` and surface once a day in the
+  daily report. Immediate mail for the irreversible, daily digest for the rest.
 - Stale flag counters expire after `BYPASS_STALE_MIN=25` min, so an old
   `[1/2]` from yesterday can't turn today's first offence into a kill.
 - Every enforcement action is appended to `audit.log` (CSV: timestamp, node,
