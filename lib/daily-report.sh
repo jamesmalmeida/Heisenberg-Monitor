@@ -684,7 +684,15 @@ fi
 # Contadores para o assunto do e-mail
 N_DOWN=$(sinfo -h -o "%N %T" 2>/dev/null | grep -ciE "down|drain|fail|inval" || true)
 N_ENF=$(awk -F, -v d="$SINCE_TS" '$1>=d && ($6=="KILLED"||$6=="CANCELLED")' "$AUDIT_LOG" 2>/dev/null | wc -l)
-SUBJECT="[Heisenberg] Relatorio diario $TODAY - ${N_DOWN} no(s) com problema, ${N_ENF} acao(oes) de politica"
+# Icone no inicio do assunto: e o que permite achar este relatorio de relance
+# no meio dos outros e-mails automaticos do cluster (aviso de job, epilogo,
+# monitor, scope-guard, VASP). Fica SEMPRE no comeco e SEMPRE o mesmo, senao
+# deixa de servir para filtro e para reconhecimento visual.
+#
+# Vai como UTF-8 cru: o graph_mailer nao reescreve o assunto, so escapa aspas e
+# barras antes de montar o JSON, e JSON e UTF-8 por definicao. Verificado
+# ponta a ponta.
+SUBJECT="${REPORT_ICON:+$REPORT_ICON }[Heisenberg] Relatorio diario $TODAY - ${N_DOWN} no(s) com problema, ${N_ENF} acao(oes) de politica"
 
 BODY=$(cat <<EOF
 <html><body style="font-family:Arial,Helvetica,sans-serif;font-size:14px;color:#222">

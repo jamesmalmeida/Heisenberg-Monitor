@@ -39,8 +39,10 @@ package that merely copies files recreates that. Put `make check` in cron.
 
 Site-specific values live in `/etc/heisenberg-monitor.conf`, never in git
 (see `heisenberg-monitor.conf.example`): admin address, LDAP search base,
-`MIN_CLUSTER_UID`, runtime directory, and the VASP directory-collision watch
-list. Every component sources it and falls back to safe defaults — mail to
+`MIN_CLUSTER_UID`, runtime directory, the VASP directory-collision watch list,
+and `REPORT_ICON` — an emoji prefixed to the daily report's subject so it stands
+out among the cluster's other automated mail. Keep it stable: an icon that
+changes is useless both as a filter and as something the eye recognises. Every component sources it and falls back to safe defaults — mail to
 `root@localhost`, no LDAP lookup — so a missing config degrades rather than
 breaks.
 

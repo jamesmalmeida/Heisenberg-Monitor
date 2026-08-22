@@ -12,6 +12,11 @@
 # Para onde vao os alertas de administracao e a copia (Cc) dos avisos a usuario.
 ADMIN_EMAIL="root@localhost"
 
+# Emoji no inicio do assunto do relatorio diario, para distingui-lo dos outros
+# e-mails automaticos do cluster na caixa de entrada. Vazio desliga.
+# Mantenha estavel: e o que serve de filtro e de reconhecimento visual.
+REPORT_ICON=""
+
 # Base de busca do LDAP para resolver o e-mail do usuario a partir do uid.
 # Se vazia, o sistema nao consulta o LDAP e manda tudo para o ADMIN_EMAIL.
 LDAP_BASE=""
