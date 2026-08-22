@@ -1,3 +1,28 @@
+# credenciais
 graph_mailer.conf
+.llm_key
+
+# estado de execucao e dados de runtime
 state/
-notify.log
+proc-classification.tsv
+docker-group-baseline.txt
+
+# logs
+*.log
+*.log.*
+
+# arquivo de auditoria com dados de jobs de usuarios (0700, so root; nunca no git)
+advisor-sent/
+
+# backups datados feitos antes de cada mudanca (ficam so na maquina)
+*.bak
+*.bak.*
+*.bak_*
+crowdsec-backup-*/
+vasp-6.6.1-aocl-bin.bak.*/
+vasp-6.6.1-aocl.makefile.bak.*
+vasp-6.6.1-aocl.module.bak.*
+
+# artefatos de sessao/handover
+.claude/
+slurm-advisor-handover.html
