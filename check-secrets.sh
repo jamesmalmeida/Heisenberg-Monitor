@@ -37,7 +37,7 @@ while read -r f; do
     # IP de maquina: exclui as faixas-base RFC1918/loopback e mascaras
     while read -r hit; do
         case "$hit" in
-            10.0.0.0|172.16.0.0|192.168.0.0|127.0.0.0|0.0.0.0|255.255.255.255|172.31.255.255) continue ;;
+            10.0.0.0|172.16.0.0|192.168.0.0|127.0.0.0|127.0.0.1|0.0.0.0|255.255.255.255|172.31.255.255) continue ;;
         esac
         report "IP" "$f: $hit"
     done < <(grep -ohE "\b([0-9]{1,3}\.){3}[0-9]{1,3}\b" "$f" 2>/dev/null | sort -u)

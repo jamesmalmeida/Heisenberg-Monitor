@@ -40,7 +40,34 @@ RUN_LOG="/root/monitoring/daily-report.log"
 # "ele tem BMC?" nao tinha resposta no relatorio - tem, e agora e coletado.
 NODES="work0 work1 work2 work3 work4 work5 work6 work7 work8 work9"
 GPU_NODES="work1 work4 work5 work6 work8"
-SSH="ssh -o BatchMode=yes -o ConnectTimeout=6 -o StrictHostKeyChecking=no"
+# Multiplexacao: este relatorio abre ~25 conexoes por no, cada uma com handshake
+# completo. Com ControlMaster a primeira conexao a cada no abre o canal e as
+# demais viajam dentro dele -- o relatorio fica bem mais rapido e o log de
+# autenticacao do no para de registrar centenas de "Accepted publickey for root"
+# por dia (eram ~400 nos nos sem GPU e ~700 nos com GPU).
+#
+# ControlPersist precisa ser MAIOR que a duracao do relatorio (~3 min): com 120
+# o master expirava no meio da execucao e as conexoes voltavam a se multiplicar
+# (medido: 15 conexoes por no sem multiplexacao, 6 com persist=120, 1 com 600).
+#
+# O socket vive num diretorio 0700 do root: quem consegue escrever no
+# ControlPath entra de carona nas conexoes ja autenticadas.
+SSH_MUX_DIR="$(mktemp -d /run/heisenberg-ssh.XXXXXX)"
+chmod 0700 "$SSH_MUX_DIR"
+SSH="ssh -o BatchMode=yes -o ConnectTimeout=6 -o StrictHostKeyChecking=no \
+     -o ControlMaster=auto -o ControlPath=$SSH_MUX_DIR/%r@%h:%p -o ControlPersist=600"
+
+# Fecha os canais no fim, inclusive se o script morrer no meio: um master
+# esquecido segura a conexao viva por tempo indeterminado.
+cleanup_ssh_mux() {
+    local sock
+    for sock in "$SSH_MUX_DIR"/*; do
+        [ -S "$sock" ] || continue
+        ssh -o ControlPath="$sock" -O exit placeholder 2>/dev/null
+    done
+    rm -rf "$SSH_MUX_DIR"
+}
+trap cleanup_ssh_mux EXIT
 
 DRY_RUN=0; USE_LLM=1
 for a in "$@"; do
@@ -318,10 +345,45 @@ journalctl -u ssh --since "$SINCE_TS" --no-pager 2>/dev/null \
 [ -z "$(journalctl -u ssh --since "$SINCE_TS" --no-pager 2>/dev/null | grep -E "Failed password|Invalid user")" ] && echo "  nenhuma falha registrada"
 
 echo
-echo "### Logins bem-sucedidos (24h)"
+echo "### Logins bem-sucedidos de usuarios (24h, head node)"
 journalctl -u ssh --since "$SINCE_TS" --no-pager 2>/dev/null \
   | grep -oE "Accepted (password|publickey) for [a-zA-Z0-9._-]+" | awk '{print $NF}' \
+  | grep -v '^root$' \
   | sort | uniq -c | sort -rn | head -10 | awk '{printf "  %-24s %s\n",$2,$1}'
+[ -z "$(journalctl -u ssh --since "$SINCE_TS" --no-pager 2>/dev/null \
+        | grep -oE "Accepted .* for [a-zA-Z0-9._-]+" | awk '{print $NF}' | grep -v '^root$')" ] \
+  && echo "  nenhum login de usuario"
+
+echo
+echo "### Logins de ROOT por origem (24h, todos os nos)"
+# O root se conecta o dia inteiro por ssh: e assim que este relatorio, o
+# monitor.sh e o scope-guard leem os nos. Sao centenas de linhas por dia, todas
+# legitimas, e contar o total nao diz nada. O que importa e a ORIGEM: root
+# vindo do head node e a propria monitoracao; root vindo de qualquer outro
+# lugar nao tem explicacao benigna e precisa saltar aos olhos.
+HEAD_IPS=$( (hostname -I 2>/dev/null; echo "127.0.0.1 ::1") | tr ' ' '\n' | grep -v '^$' | sort -u)
+printf "%-8s %-14s %s\n" NODE DA_MONITORACAO DE_OUTRAS_ORIGENS
+ROOT_ESTRANHO=""
+for n in $NODES; do
+    ping -c1 -W2 "$n" >/dev/null 2>&1 || { printf "%-8s %-14s %s\n" "$n" "-" "inacessivel"; continue; }
+    origens=$($SSH "$n" "journalctl -u ssh --since '$SINCE_TS' --no-pager 2>/dev/null \
+              | grep -oE 'Accepted (password|publickey) for root from [0-9a-fA-F.:]+' \
+              | awk '{print \$NF}' | sort | uniq -c" 2>/dev/null)
+    esperado=0; estranho=""
+    while read -r cnt ip; do
+        [ -n "${ip:-}" ] || continue
+        if echo "$HEAD_IPS" | grep -qxF "$ip"; then
+            esperado=$((esperado + cnt))
+        else
+            estranho="$estranho $ip($cnt)"
+            ROOT_ESTRANHO="$ROOT_ESTRANHO $n:$ip"
+        fi
+    done <<< "$origens"
+    printf "%-8s %-14s %s\n" "$n" "$esperado" "${estranho:-nenhuma}"
+done
+if [ -n "$ROOT_ESTRANHO" ]; then
+    echo "ATENCAO: root autenticou a partir de origem fora do head node:$ROOT_ESTRANHO"
+fi
 
 echo
 echo "### CrowdSec / firewall"
@@ -501,6 +563,12 @@ Seja concreto e cite os numeros dos dados. Nao invente informacao ausente.
   aparecer mais de uma vez no mesmo no.
 - Inlet acima do limiar em TRES ou mais nos ao mesmo tempo: neste caso diga
   EXPLICITAMENTE que o problema e a refrigeracao da SALA, nao das maquinas.
+- Qualquer valor na coluna DE_OUTRAS_ORIGENS da secao "Logins de ROOT por
+  origem", ou a linha que comeca com "ATENCAO: root autenticou": alguem entrou
+  como root a partir de uma maquina que nao e o head node. Nenhuma tarefa
+  automatica do cluster faz isso. Cite o no, o IP e a contagem, e trate como
+  possivel comprometimento: a acao e identificar a origem do IP e, nao sendo
+  reconhecida, revogar a chave em ~root/.ssh/authorized_keys daquele no.
 - Nome marcado como NOVO na secao "Grupo docker": alguem entrou no grupo docker
   desde a ultima revisao. Membro desse grupo vira root na maquina com um comando
   (`docker run -v /:/host`), sem sudo e sem rastro no log de sudo. Cite o no e o
@@ -541,6 +609,11 @@ Seja concreto e cite os numeros dos dados. Nao invente informacao ausente.
   vale para o work9/ilum, que e a conta que opera a stack da IlumA em Docker.
 - Linha "baseline desatualizada" na secao "Grupo docker": nao e incidente de
   seguranca, e so limpeza de cadastro. Cite como observacao de uma linha.
+- Coluna DA_MONITORACAO da secao "Logins de ROOT por origem": e o proprio
+  relatorio, o monitor.sh e o scope-guard lendo os nos por ssh. Centenas por dia
+  e o normal. NAO reporte como problema, NAO comente o volume e NAO recomende
+  reduzir. So vale citar se a coluna estiver ZERADA em algum no acessivel: ai
+  quem parou foi a monitoracao daquele no.
 
 === NAO REPORTE, EM NENHUMA HIPOTESE ===
 - "Refrigeracao degradada" quando o Inlet do no estiver normal E as ventoinhas
