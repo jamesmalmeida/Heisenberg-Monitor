@@ -12,6 +12,9 @@
 set -u
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 2
 
+# Padroes especificos deste sitio (fora do git). Ver check-secrets.local.example.
+LOCAL_PATTERNS="${CHECK_SECRETS_LOCAL:-./check-secrets.local}"
+
 if [ "${1:-}" = --staged ]; then
     files=$(git diff --cached --name-only --diff-filter=ACM)
 else
@@ -24,7 +27,7 @@ report() { printf '  %-22s %s\n' "$1" "$2"; fail=1; }
 
 while read -r f; do
     [ -f "$f" ] || continue
-    case "$f" in check-secrets.sh|*.example) continue ;; esac
+    case "$f" in *.example) continue ;; esac
 
     # e-mail real (o .example usa root@localhost e dominios de exemplo)
     while read -r hit; do
@@ -43,7 +46,17 @@ while read -r f; do
     done < <(grep -ohE "\b([0-9]{1,3}\.){3}[0-9]{1,3}\b" "$f" 2>/dev/null | sort -u)
 
     grep -qE 'dc=[a-z0-9]+,?dc=' "$f" 2>/dev/null && report "base LDAP" "$f"
-    grep -qiE 'iluma\.[a-z.]+|cnpem\.br' "$f" 2>/dev/null && report "host interno" "$f"
+
+    # Padroes do sitio: ficam em check-secrets.local, fora do git. Este script
+    # nao pode carregar o dado que procura -- ate 23/08/2026 ele trazia o
+    # dominio da instituicao embutido, e nao se acusava porque se excluia da
+    # varredura. A exclusao agora e so dos *.example.
+    if [ -r "$LOCAL_PATTERNS" ]; then
+        while read -r pat; do
+            case "$pat" in ''|\#*) continue ;; esac
+            grep -qiE "$pat" "$f" 2>/dev/null && report "padrao do sitio" "$f: /$pat/"
+        done < "$LOCAL_PATTERNS"
+    fi
 done <<< "$files"
 
 if [ "$fail" -eq 0 ]; then

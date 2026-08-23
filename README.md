@@ -54,9 +54,17 @@ Secrets stay outside both the repo and that file:
 | `graph_mailer.conf` | 0600 | Microsoft Graph OAuth2 client credentials |
 
 `./check-secrets.sh` scans tracked (or staged) files for real e-mail addresses,
-machine IPs, LDAP bases and internal hostnames. Generic RFC1918 network
-definitions are deliberately allowed — scrubbing those would make the network
-documentation incoherent.
+machine IPs and LDAP bases. Generic RFC1918 network definitions are deliberately
+allowed — scrubbing those would make the network documentation incoherent.
+
+Patterns that are specific to *your* site (institution domain, internal network
+prefixes, server names) go in `check-secrets.local`, which is gitignored — see
+`check-secrets.local.example`. The scanner itself stays versioned: a security
+gate nobody can read or review is worth little, and `make test` depends on it.
+But it must not *carry* the data it looks for. It did until 2026-08-23 — the
+institution's domain was hardcoded in the pattern list, and the file excluded
+itself from its own scan, so it never reported itself. The self-exclusion is now
+limited to `*.example` files.
 
 ## Repository layout
 

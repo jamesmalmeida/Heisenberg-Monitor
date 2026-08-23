@@ -27,3 +27,6 @@ vasp-6.6.1-aocl.module.bak.*
 .claude/
 slurm-advisor-handover.html
 bin/__pycache__/
+
+# padroes de sitio do check-secrets (nunca versionar)
+check-secrets.local
