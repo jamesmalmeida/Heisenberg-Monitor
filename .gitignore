@@ -14,6 +14,10 @@ docker-group-baseline.txt
 # arquivo de auditoria com dados de jobs de usuarios (0700, so root; nunca no git)
 advisor-sent/
 
+# relatorios diarios arquivados: contem achado de seguranca do cluster
+# (IP de origem de login de root, nome em grupo docker). 0700/0600, so root.
+daily-reports/
+
 # backups datados feitos antes de cada mudanca (ficam so na maquina)
 *.bak
 *.bak.*

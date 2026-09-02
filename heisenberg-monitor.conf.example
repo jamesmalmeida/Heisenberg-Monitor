@@ -30,6 +30,15 @@ MIN_CLUSTER_UID=1000000
 # Precisa ser gravavel pelo root e NAO deve ficar dentro do repositorio.
 MONITOR_DIR="/root/monitoring"
 
+# Onde o relatorio diario guarda o proprio corpo. A execucao de cada dia le o
+# ultimo arquivo daqui para marcar o que ja constava do relatorio anterior --
+# apagar o diretorio nao quebra nada, so zera a comparacao por um dia.
+# Contem achado de seguranca; o script cria com 0700 e grava com 0600.
+REPORT_ARCHIVE_DIR="$MONITOR_DIR/daily-reports"
+
+# Por quantos dias manter os relatorios arquivados.
+REPORT_KEEP_DAYS=90
+
 # vasp-hang-watch: usuarios cujos jobs recebem a checagem de colisao de
 # diretorio (dois jobs gravando na mesma pasta). Lista separada por espacos;
 # vazia desliga a checagem. O aviso vai para COLLISION_TO, ou para o

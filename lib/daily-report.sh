@@ -31,6 +31,22 @@ RECIPIENT="$ADMIN_EMAIL"
 # Um From: aqui e ignorado - mantido fora para nao divergir do monitor.sh.
 KEYFILE="/root/monitoring/.llm_key"
 AUDIT_LOG="/root/monitoring/audit.log"
+# 2026-09-02: o relatorio passou a guardar o proprio corpo. Duas razoes:
+# auditoria (ate aqui o unico rastro era a linha do RUN_LOG, sem o conteudo) e
+# comparacao -- a execucao de hoje le o ultimo relatorio arquivado e marca o que
+# ja constava dele. Guarda so a ANALISE, nao o digest: o digest e o dado bruto,
+# reconstruivel, e multiplicaria o tamanho do arquivo por vinte.
+#
+# Contem achado de seguranca do cluster (IP de origem de login de root, nome em
+# grupo docker). Mesmo regime do advisor-sent: 0700 no diretorio, 0600 nos
+# arquivos, root-only, fora do git.
+REPORT_ARCHIVE_DIR="${REPORT_ARCHIVE_DIR:-${MONITOR_DIR:-/root/monitoring}/daily-reports}"
+REPORT_KEEP_DAYS="${REPORT_KEEP_DAYS:-90}"
+# Marca gravada no arquivo quando a analise falhou. O arquivamento acontece de
+# qualquer jeito (o rastro de que o relatorio saiu sem analise tambem e
+# auditoria), mas o carregador pula esses arquivos: alimentar o prompt de amanha
+# com "a analise automatica falhou" faria o modelo comparar contra nada.
+REPORT_FAIL_MARK="<!-- analise-falhou -->"
 DOCKER_BASELINE="/root/monitoring/docker-group-baseline.txt"
 NOTIFY_LOG="/root/monitoring/notify.log"
 RUN_LOG="/root/monitoring/daily-report.log"
@@ -502,8 +518,52 @@ journalctl -u slurmctld --since "$SINCE_TS" --no-pager -p err 2>/dev/null | tail
 }
 
 # ------------------------------------------------------------- analise LLM --
+# ------------------------------------------------- arquivo e comparacao ----
+# Guarda a analise de hoje. Nunca falha o relatorio: se o diretorio nao puder
+# ser criado, retorna 0 e o e-mail sai igual.
+archive_report() {
+    local analysis="$1" f
+    install -d -m 0700 "$REPORT_ARCHIVE_DIR" 2>/dev/null || return 0
+    f="$REPORT_ARCHIVE_DIR/${TODAY}.html"
+    {
+        printf '<!-- heisenberg daily-report %s -->\n' "$NOW"
+        case "$analysis" in
+            *ERRO_LLM*|*"analise automatica falhou"*|*"desativada"*)
+                printf '%s\n' "$REPORT_FAIL_MARK" ;;
+        esac
+        printf '%s\n' "$analysis"
+    } > "$f" 2>/dev/null && chmod 0600 "$f" 2>/dev/null
+    find "$REPORT_ARCHIVE_DIR" -name '*.html' -mtime "+$REPORT_KEEP_DAYS" -delete 2>/dev/null
+    return 0
+}
+
+# Devolve na saida padrao o CAMINHO do ultimo relatorio aproveitavel.
+#
+# Devolve o caminho e nao o conteudo de proposito: quem chama precisa tanto do
+# texto quanto da DATA, e a data so existe no nome do arquivo. Uma versao
+# anterior desta funcao imprimia o conteudo e atribuia a data a uma variavel
+# global -- que se perdia, porque a funcao roda dentro de $( ), ou seja, num
+# subshell. O sintoma era a analise sair com "ja constava em " sem data nenhuma,
+# e o `bash -n` passava. Nao volte a atribuir variavel do pai aqui dentro.
+#
+# NAO usa "ontem": se o cron nao rodou, se o head estava fora do ar ou se o
+# sendmail falhou, nao existe arquivo de D-1 e a cadeia se quebraria em silencio.
+# Pega o mais recente que existir, exclui o de hoje (o script pode ser rodado
+# duas vezes no mesmo dia) e pula os que tem a marca de falha.
+find_prev_report() {
+    local f d
+    for f in $(ls -1r "$REPORT_ARCHIVE_DIR"/????-??-??.html 2>/dev/null); do
+        d=$(basename "$f" .html)
+        [ "$d" = "$TODAY" ] && continue
+        grep -qF "$REPORT_FAIL_MARK" "$f" 2>/dev/null && continue
+        printf '%s' "$f"
+        return 0
+    done
+    return 1
+}
+
 analyze() {
-    local digest="$1"
+    local digest="$1" prev="${2:-}"
     # O ask-iluma le o $KEYFILE sozinho; conferimos aqui so para falhar com
     # mensagem clara em vez de erro generico da ferramenta.
     [ ! -r "$KEYFILE" ] && { echo "ERRO: $KEYFILE ilegivel"; return 1; }
@@ -530,10 +590,36 @@ apenas HTML simples (<h3>, <p>, <ul>, <li>, <b>). Nao use markdown.
 
 <h3>Situacao geral</h3> - dois a tres periodos dizendo se o cluster esta saudavel.
 <h3>Pontos de atencao</h3> - lista com o que fugiu do normal. Se nada fugiu, diga isso.
+<h3>O que persiste</h3> - comparacao com o relatorio anterior. Regra mecanica abaixo.
 <h3>Acoes recomendadas</h3> - lista priorizada do que o administrador deve fazer.
 Se nao houver nada a fazer, escreva exatamente: <p>Nenhuma acao necessaria.</p>
 
+Sao QUATRO secoes, nesta ordem. Nao omita nenhuma.
+
 Seja concreto e cite os numeros dos dados. Nao invente informacao ausente.
+
+=== SECAO "O QUE PERSISTE" - REGRA MECANICA ===
+Depois dos dados pode vir um bloco delimitado por
+"----- RELATORIO ANTERIOR (data) -----". Ele traz as secoes "Pontos de atencao"
+e "Acoes recomendadas" do ultimo relatorio gerado.
+
+Se o bloco NAO existir, escreva exatamente
+<p>Sem relatorio anterior para comparar.</p>
+e passe para a proxima secao. Nao procure o bloco duas vezes.
+
+Se existir, percorra UMA vez a sua propria lista de "Pontos de atencao" de hoje
+e compare com a lista do bloco. Dois itens sao O MESMO quando citam O MESMO NO e
+A MESMA CONDICAO (ex.: "work2" + "fonte sem AC"). So isso conta. Nao compare a
+prosa da "Situacao geral", nao julgue semelhanca e nao volte atras.
+- Item nas DUAS listas: <li><b>NO</b> CONDICAO - ja constava em DATA</li>
+- Item so no bloco anterior, ausente hoje: <li>resolvido: NO CONDICAO</li>
+- Item so de hoje: nao escreva nada sobre ele nesta secao.
+Nao acrescente item que nao esteja em nenhuma das duas listas.
+Se nenhum item se repetiu e nada foi resolvido, escreva exatamente
+<p>Nenhum item do relatorio anterior se repetiu.</p>
+
+Em "Acoes recomendadas", item que voce marcou como persistente vem PRIMEIRO na
+lista, antes dos que apareceram hoje pela primeira vez.
 
 === GATILHOS CRITICOS ===
 - No que nao responde ao ping.
@@ -662,7 +748,19 @@ EOF
     # proprio modelo, e chega ao administrador como ruido. Se a analise falhar,
     # o e-mail sai dizendo isso em uma linha - os dados brutos completos vao
     # logo abaixo e continuam sendo a parte confiavel do relatorio.
-    printf '%s' "$digest" \
+    # O relatorio anterior entra depois dos dados, delimitado, e so quando
+    # existe. Ausente o bloco, a regra mecanica ja tem o ramo "sem relatorio
+    # anterior" -- o prompt nao muda de forma.
+    local payload="$digest"
+    if [ -n "$prev" ]; then
+        payload="$digest
+
+----- RELATORIO ANTERIOR ($PREV_DATE) -----
+$prev
+----- FIM DO RELATORIO ANTERIOR -----"
+    fi
+
+    printf '%s' "$payload" \
         | ask-iluma --raw --max-tokens 12000 "$instruction" \
               2>>"$RUN_LOG" \
         || echo "ERRO_LLM_VAZIO"
@@ -671,9 +769,20 @@ EOF
 # ------------------------------------------------------------------ envio ---
 DIGEST=$(collect 2>/dev/null)
 
+# Carrega ANTES de arquivar o de hoje, senao o glob acharia o proprio arquivo.
+# Corta a "Situacao geral" do anterior: e prosa, nao entra na comparacao, e cada
+# token a mais no prompt conta -- ver o comentario do --max-tokens acima.
+PREV_FILE=$(find_prev_report || true)
+PREV_DATE=""
+PREV_REPORT=""
+if [ -n "$PREV_FILE" ]; then
+    PREV_DATE=$(basename "$PREV_FILE" .html)
+    PREV_REPORT=$(sed -n '/<h3>Pontos de aten/,$p' "$PREV_FILE" 2>/dev/null)
+fi
+
 ANALYSIS=""
 if [ "$USE_LLM" -eq 1 ]; then
-    ANALYSIS=$(analyze "$DIGEST" 2>/dev/null)
+    ANALYSIS=$(analyze "$DIGEST" "$PREV_REPORT" 2>/dev/null)
     case "$ANALYSIS" in
         ERRO_LLM*|"") ANALYSIS="<p><b>A analise automatica falhou.</b> Os dados brutos coletados seguem abaixo, sem interpretacao.</p>" ;;
     esac
@@ -714,9 +823,19 @@ if [ "$DRY_RUN" -eq 1 ]; then
     echo "===================== DADOS ======================="
     echo "$DIGEST"
     echo
-    echo "(dry-run: e-mail nao enviado; assunto seria: $SUBJECT)"
+    if [ -n "$PREV_REPORT" ]; then
+        echo "(comparado com o relatorio de $PREV_DATE, $(printf '%s' "$PREV_REPORT" | wc -l) linhas)"
+    else
+        echo "(sem relatorio anterior arquivado para comparar)"
+    fi
+    echo "(dry-run: e-mail nao enviado e nada arquivado; assunto seria: $SUBJECT)"
     exit 0
 fi
+
+# Arquiva antes do envio: a analise ja existe e vale guardar mesmo que o
+# sendmail falhe -- senao um problema de e-mail quebraria tambem a cadeia de
+# comparacao do dia seguinte.
+archive_report "$ANALYSIS"
 
 {
     printf 'To: %s\r\n' "$RECIPIENT"
@@ -728,7 +847,8 @@ fi
 } | /usr/sbin/sendmail -t
 RC=$?
 
-printf '%s daily-report to=%s subject=%q sendmail_rc=%d nodes_down=%s enforcement=%s\n' \
-    "$(date '+%Y-%m-%d %H:%M:%S')" "$RECIPIENT" "$SUBJECT" "$RC" "$N_DOWN" "$N_ENF" >> "$RUN_LOG"
+printf '%s daily-report to=%s subject=%q sendmail_rc=%d nodes_down=%s enforcement=%s comparado_com=%s\n' \
+    "$(date '+%Y-%m-%d %H:%M:%S')" "$RECIPIENT" "$SUBJECT" "$RC" "$N_DOWN" "$N_ENF" \
+    "${PREV_DATE:-nenhum}" >> "$RUN_LOG"
 
 exit $RC
